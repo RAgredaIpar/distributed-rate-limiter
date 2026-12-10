@@ -18,6 +18,3 @@ go.work
 .idea/
 *.swp
 *~
-
-# Internal temporary tooling and caches
-.superpowers/
