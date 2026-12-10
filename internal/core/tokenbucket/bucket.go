@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 )
 
 // Bucket implements an in-memory token bucket rate limiter with lazy continuous refill.

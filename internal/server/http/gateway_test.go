@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/circuitbreaker"
-	"github.com/distributed-rate-limiter/internal/core"
-	"github.com/distributed-rate-limiter/internal/limiter"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/circuitbreaker"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/limiter"
 )
 
 type dummyStore struct{}

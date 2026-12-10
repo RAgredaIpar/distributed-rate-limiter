@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 

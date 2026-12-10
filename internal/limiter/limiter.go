@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/core"
-	"github.com/distributed-rate-limiter/internal/telemetry"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/telemetry"
 )
 
 var _ core.Limiter = (*Engine)(nil)

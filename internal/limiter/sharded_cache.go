@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 )
 
 type localEntry struct {

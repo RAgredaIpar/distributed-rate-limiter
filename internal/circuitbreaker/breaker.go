@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 )
 
 var _ core.CircuitBreaker = (*Breaker)(nil)

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package ratelimit.v1;
 
-option go_package = "github.com/distributed-rate-limiter/proto/ratelimit/v1;ratelimitv1";
+option go_package = "github.com/RAgredaIpar/distributed-rate-limiter/proto/ratelimit/v1;ratelimitv1";
 
 // Criticality specifies the priority of the request.
 enum Criticality {

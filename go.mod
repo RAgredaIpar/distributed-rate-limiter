@@ -1,4 +1,4 @@
-module github.com/distributed-rate-limiter
+module github.com/RAgredaIpar/distributed-rate-limiter
 
 go 1.26.0
 

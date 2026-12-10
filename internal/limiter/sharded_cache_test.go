@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 )
 
 type mockClock struct {

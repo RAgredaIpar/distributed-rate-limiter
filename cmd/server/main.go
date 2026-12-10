@@ -10,12 +10,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/distributed-rate-limiter/internal/circuitbreaker"
-	"github.com/distributed-rate-limiter/internal/core"
-	"github.com/distributed-rate-limiter/internal/limiter"
-	serverhttp "github.com/distributed-rate-limiter/internal/server/http"
-	redisstore "github.com/distributed-rate-limiter/internal/storage/redis"
-	"github.com/distributed-rate-limiter/internal/telemetry"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/circuitbreaker"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/limiter"
+	serverhttp "github.com/RAgredaIpar/distributed-rate-limiter/internal/server/http"
+	redisstore "github.com/RAgredaIpar/distributed-rate-limiter/internal/storage/redis"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/telemetry"
 	goredis "github.com/redis/go-redis/v9"
 )
 

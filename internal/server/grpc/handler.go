@@ -3,8 +3,8 @@ package grpc
 import (
 	"context"
 
-	"github.com/distributed-rate-limiter/internal/core"
-	ratelimitv1 "github.com/distributed-rate-limiter/proto/ratelimit/v1"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	ratelimitv1 "github.com/RAgredaIpar/distributed-rate-limiter/proto/ratelimit/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
