@@ -1,6 +1,6 @@
 # Distributed Rate Limiter
 
-[![Go Version](https://img.shields.io/badge/go-1.22%2B-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/go-1.26%2B-blue.svg)](https://golang.org)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A high-performance, production-ready **Two-Tier Distributed Rate Limiter** built in Go. Designed for high-throughput microservices and API gateways, it combines sub-microsecond local in-memory token batching with globally consistent Redis synchronization, automated circuit breaking, hybrid fallback degradation, and full Prometheus observability.
@@ -178,7 +178,7 @@ The system exposes industry-standard Prometheus metrics on `/metrics`:
 ## Quickstart Guide
 
 ### Prerequisites
-- Go 1.22+
+- Go 1.26+
 - Redis 7.0+ (standalone or cluster)
 - Docker & Docker Compose (optional for local deployment)
 
@@ -194,7 +194,7 @@ docker run -d --name ratelimit-redis -p 6379:6379 redis:7-alpine
 Clone the repository and build the binary:
 ```bash
 # Clone the repository
-git clone https://github.com/distributed-rate-limiter.git
+git clone https://github.com/RAgredaIpar/distributed-rate-limiter.git
 cd distributed-rate-limiter
 
 # Execute tests and build binary using Makefile
