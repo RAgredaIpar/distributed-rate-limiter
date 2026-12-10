@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Vet, Race Tests, Benchmarks & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Static analysis (go vet)
+        run: go vet ./...
+
+      - name: Run tests with race detector and coverage
+        run: |
+          go test -race -covermode=atomic -coverprofile=coverage.out ./...
+          {
+            echo "## Test Coverage"
+            echo '```'
+            go tool cover -func=coverage.out | tail -n 15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run benchmark smoke suite
+        run: |
+          {
+            echo "## Benchmark Smoke Results"
+            echo '```'
+            go test -run='^$' -bench=. -benchmem -benchtime=200ms ./internal/...
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build server binary
+        run: go build -v ./cmd/server

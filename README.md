@@ -1,5 +1,6 @@
 # Distributed Rate Limiter
 
+[![CI](https://github.com/RAgredaIpar/distributed-rate-limiter/actions/workflows/ci.yml/badge.svg)](https://github.com/RAgredaIpar/distributed-rate-limiter/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/go-1.26%2B-blue.svg)](https://golang.org)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
