@@ -202,6 +202,45 @@ func TestShardedCacheEdgeCases(t *testing.T) {
 	}
 }
 
+func TestShardedCacheEvictionAndSmallBatchWatermark(t *testing.T) {
+	clock := &mockClock{current: time.Unix(3000, 0)}
+	cache := NewShardedCache(16, clock)
+
+	// Small batch (size 4): 4/5 == 0 previously disabled proactive refill; now watermark is 1.
+	cache.ReplenishBatch("tenant:small", 4, 10*time.Second)
+	allowed, remaining, needsRefill := cache.TryConsumeLocal("tenant:small", 3)
+	if !allowed || remaining != 1 || !needsRefill {
+		t.Fatalf("expected allowed=true, remaining=1, needsRefill=true for small batch; got %v, %d, %v", allowed, remaining, needsRefill)
+	}
+
+	// Add an entry that expires and verify delete-on-read + EvictExpired + Len.
+	cache.ReplenishBatch("tenant:expire-read", 10, 5*time.Second)
+	cache.ReplenishBatch("tenant:expire-sweep", 10, 5*time.Second)
+	cache.ReplenishBatch("tenant:alive", 10, 30*time.Second)
+
+	if cache.Len() != 4 {
+		t.Fatalf("expected 4 entries, got %d", cache.Len())
+	}
+
+	clock.Advance(6 * time.Second)
+	// Delete-on-read
+	if allowed, _, _ := cache.TryConsumeLocal("tenant:expire-read", 1); allowed {
+		t.Fatal("expected expired key to be rejected")
+	}
+	if cache.Len() != 3 {
+		t.Fatalf("expected expired key removed on read (len=3), got %d", cache.Len())
+	}
+
+	// Bulk sweep
+	evicted := cache.EvictExpired()
+	if evicted != 1 {
+		t.Fatalf("expected 1 evicted key from sweep, got %d", evicted)
+	}
+	if cache.Len() != 2 {
+		t.Fatalf("expected 2 live entries remaining, got %d", cache.Len())
+	}
+}
+
 func BenchmarkShardedCacheTryConsumeLocal(b *testing.B) {
 	clock := core.NewSystemClock()
 	cache := NewShardedCache(64, clock)

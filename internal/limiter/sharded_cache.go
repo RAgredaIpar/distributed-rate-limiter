@@ -2,6 +2,7 @@
 package limiter
 
 import (
+	"context"
 	"hash/fnv"
 	"math"
 	"sync"
@@ -12,11 +13,12 @@ import (
 )
 
 type localEntry struct {
-	mu          sync.Mutex
-	tokens      int64
-	initialSize int64
-	expiresAt   time.Time
-	refilling   int32
+	mu              sync.Mutex
+	tokens          int64
+	remoteRemaining int64
+	initialSize     int64
+	expiresAt       time.Time
+	refilling       int32
 }
 
 type cacheShard struct {
@@ -71,11 +73,74 @@ func (c *ShardedCache) ShardCount() int {
 	return int(c.numShards)
 }
 
+// Len returns the total number of entries currently stored across all shards.
+func (c *ShardedCache) Len() int {
+	total := 0
+	for _, shard := range c.shards {
+		shard.mu.RLock()
+		total += len(shard.entries)
+		shard.mu.RUnlock()
+	}
+	return total
+}
+
+func (c *ShardedCache) deleteIfExpired(shard *cacheShard, key string, entry *localEntry, now time.Time) {
+	shard.mu.Lock()
+	if cur, ok := shard.entries[key]; ok && cur == entry {
+		entry.mu.Lock()
+		if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+			delete(shard.entries, key)
+		}
+		entry.mu.Unlock()
+	}
+	shard.mu.Unlock()
+}
+
+// EvictExpired sweeps all shards and removes expired entries, returning the number of evicted keys.
+func (c *ShardedCache) EvictExpired() int {
+	now := c.clock.Now()
+	evicted := 0
+	for _, shard := range c.shards {
+		shard.mu.Lock()
+		for k, entry := range shard.entries {
+			entry.mu.Lock()
+			expired := !entry.expiresAt.IsZero() && now.After(entry.expiresAt)
+			entry.mu.Unlock()
+			if expired {
+				delete(shard.entries, k)
+				evicted++
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return evicted
+}
+
+// StartJanitor launches a background goroutine that periodically calls EvictExpired until ctx is canceled.
+func (c *ShardedCache) StartJanitor(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.EvictExpired()
+			}
+		}
+	}()
+}
+
 // TryConsumeLocal attempts to deduct cost tokens from the local cache entry for key.
 // Returns:
 //   - allowed: true if the local cache has sufficient unexpired tokens.
-//   - remaining: remaining token balance after consumption (or current balance if rejected).
-//   - needsRefill: true when the balance falls to/below the 20% low watermark (via atomic CAS)
+//   - remaining: estimated global remaining balance (local + last known remote) when allowed,
+//     or local token balance when rejected.
+//   - needsRefill: true when the local balance falls to/below the 20% low watermark (via atomic CAS)
 //     or when the key is missing/expired/insufficient.
 func (c *ShardedCache) TryConsumeLocal(key string, cost int64) (bool, int64, bool) {
 	if cost < 0 {
@@ -93,34 +158,51 @@ func (c *ShardedCache) TryConsumeLocal(key string, cost int64) (bool, int64, boo
 	}
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
 	now := c.clock.Now()
 	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
 		entry.tokens = 0
+		entry.remoteRemaining = 0
+		entry.mu.Unlock()
+		c.deleteIfExpired(shard, key, entry, now)
 		return false, 0, true
 	}
 
 	if entry.tokens < cost {
-		return false, entry.tokens, true
+		localBal := entry.tokens
+		entry.mu.Unlock()
+		return false, localBal, true
 	}
 
 	entry.tokens -= cost
-	remaining := entry.tokens
+	localRemaining := entry.tokens
+	estimatedTotal := localRemaining + entry.remoteRemaining
 
 	lowWatermark := entry.initialSize / 5 // 20%
+	if entry.initialSize > 1 && lowWatermark == 0 {
+		lowWatermark = 1
+	}
 	needsRefill := false
-	if remaining <= lowWatermark && atomic.CompareAndSwapInt32(&entry.refilling, 0, 1) {
+	if localRemaining <= lowWatermark && atomic.CompareAndSwapInt32(&entry.refilling, 0, 1) {
 		needsRefill = true
 	}
+	entry.mu.Unlock()
 
-	return true, remaining, needsRefill
+	return true, estimatedTotal, needsRefill
 }
 
 // ReplenishBatch adds tokens to the cache entry for key, sets its TTL, and resets the refilling flag.
 func (c *ShardedCache) ReplenishBatch(key string, tokens int64, ttl time.Duration) {
+	c.ReplenishBatchWithRemote(key, tokens, 0, ttl)
+}
+
+// ReplenishBatchWithRemote adds tokens to the cache entry for key, updates the last known remote balance,
+// sets its TTL, and resets the refilling flag.
+func (c *ShardedCache) ReplenishBatchWithRemote(key string, tokens int64, remoteRemaining int64, ttl time.Duration) {
 	if tokens < 0 {
 		tokens = 0
+	}
+	if remoteRemaining < 0 {
+		remoteRemaining = 0
 	}
 
 	shard := c.getShard(key)
@@ -147,6 +229,7 @@ func (c *ShardedCache) ReplenishBatch(key string, tokens int64, ttl time.Duratio
 		entry.tokens += tokens
 	}
 
+	entry.remoteRemaining = remoteRemaining
 	entry.initialSize = entry.tokens
 	if ttl > 0 {
 		entry.expiresAt = now.Add(ttl)
@@ -169,7 +252,7 @@ func (c *ShardedCache) ClearRefilling(key string) {
 	}
 }
 
-// GetTokens returns the current token balance and existence state for key, clearing expired entries.
+// GetTokens returns the current local token balance and existence state for key, evicting expired entries.
 func (c *ShardedCache) GetTokens(key string) (int64, bool) {
 	shard := c.getShard(key)
 
@@ -182,13 +265,16 @@ func (c *ShardedCache) GetTokens(key string) (int64, bool) {
 	}
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
 	now := c.clock.Now()
 	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
 		entry.tokens = 0
+		entry.remoteRemaining = 0
+		entry.mu.Unlock()
+		c.deleteIfExpired(shard, key, entry, now)
 		return 0, false
 	}
+	tokens := entry.tokens
+	entry.mu.Unlock()
 
-	return entry.tokens, true
+	return tokens, true
 }

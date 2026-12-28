@@ -3,10 +3,21 @@ package limiter
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
+	"sync"
 	"time"
 
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core/tokenbucket"
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/telemetry"
+)
+
+const (
+	defaultTTL        = time.Minute
+	maxTTL            = 24 * time.Hour
+	maxAsyncRefills   = 128
+	asyncRefillBudget = 2 * time.Second
 )
 
 var _ core.Limiter = (*Engine)(nil)
@@ -18,6 +29,14 @@ type Engine struct {
 	breaker core.CircuitBreaker
 	clock   core.Clock
 	metrics *telemetry.MetricsCollector
+
+	fallbackMu      sync.Mutex
+	fallbackBuckets map[string]*tokenbucket.Bucket
+
+	bgWg     sync.WaitGroup
+	bgSem    chan struct{}
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
 }
 
 // NewEngine constructs a new Engine coordinating Tier 1 and Tier 2 rate-limiting tiers.
@@ -26,32 +45,68 @@ func NewEngine(cache *ShardedCache, store core.RemoteStore, breaker core.Circuit
 	if clock == nil {
 		clock = core.NewSystemClock()
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Engine{
-		cache:   cache,
-		store:   store,
-		breaker: breaker,
-		clock:   clock,
+		cache:           cache,
+		store:           store,
+		breaker:         breaker,
+		clock:           clock,
+		fallbackBuckets: make(map[string]*tokenbucket.Bucket),
+		bgSem:           make(chan struct{}, maxAsyncRefills),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 	}
 }
 
-// WithMetrics attaches a telemetry metrics collector to the Engine.
+// WithMetrics attaches a telemetry metrics collector to the Engine and initializes the breaker state gauge.
 func (e *Engine) WithMetrics(m *telemetry.MetricsCollector) *Engine {
 	e.metrics = m
+	if m != nil {
+		m.RecordCircuitState(e.breaker.State())
+	}
 	return e
+}
+
+// Close cancels in-flight background refill goroutines and waits for them to exit cleanly.
+func (e *Engine) Close() {
+	e.bgCancel()
+	e.bgWg.Wait()
+}
+
+func computeTTL(capacity int64, refillRate float64) time.Duration {
+	if capacity <= 0 || refillRate <= 0 {
+		return defaultTTL
+	}
+	fillSeconds := math.Ceil(float64(capacity) / refillRate)
+	ttl := time.Duration(fillSeconds)*time.Second + defaultTTL
+	if ttl > maxTTL {
+		return maxTTL
+	}
+	return ttl
 }
 
 // Allow evaluates an inbound rate-limiting request against Tier 1 (local RAM) and Tier 2 (remote store).
 // It manages circuit breaking, background refills, and hybrid fallback policies.
 func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Decision, err error) {
-	start := time.Now()
-	defer func() {
-		if e.metrics != nil {
-			e.metrics.ObserveDecision(decision.TierUsed, decision.Allowed, time.Since(start))
-			e.metrics.RecordCircuitState(e.breaker.State())
-		}
-	}()
+	if req.Key == "" || req.Cost < 0 || req.Capacity < 0 || req.RefillRate < 0 {
+		return core.Decision{}, fmt.Errorf("%w: invalid rate limit parameters", core.ErrInvalidRequest)
+	}
 
-	if req.Cost <= 0 {
+	var start time.Time
+	if e.metrics != nil {
+		start = time.Now()
+		defer func() {
+			if err == nil {
+				e.metrics.ObserveDecision(decision.TierUsed, decision.Allowed, time.Since(start))
+				// Avoid locking the global circuit breaker mutex on Tier 1 local hits.
+				if decision.TierUsed != core.TierLocal {
+					e.metrics.RecordCircuitState(e.breaker.State())
+				}
+			}
+		}()
+	}
+
+	if req.Cost == 0 {
 		req.Cost = 1
 	}
 	if req.BatchSize <= 0 {
@@ -76,7 +131,7 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 	allowed, remaining, needsRefill := e.cache.TryConsumeLocal(req.Key, req.Cost)
 	if allowed {
 		if needsRefill {
-			go e.asyncRefill(req)
+			e.tryScheduleRefill(req)
 		}
 		return core.Decision{
 			Allowed:    true,
@@ -101,10 +156,14 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 		batchSize = req.Capacity
 	}
 
+	ttl := computeTTL(req.Capacity, req.RefillRate)
+
 	// 3. Try Tier 2: Remote Store (Redis Lua lease)
-	lease, err := e.store.AcquireLease(ctx, req.Key, req.Cost, batchSize, req.Capacity, req.RefillRate, time.Minute)
+	lease, err := e.store.AcquireLease(ctx, req.Key, req.Cost, batchSize, req.Capacity, req.RefillRate, ttl)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) {
+			e.breaker.ReleaseCanary()
+		} else {
 			e.breaker.RecordFailure()
 		}
 		return e.handleFallback(req, err.Error())
@@ -126,22 +185,39 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 	// Deduct cost and store surplus batch tokens in local cache
 	localGranted := lease.GrantedTokens - req.Cost
 	if localGranted > 0 {
-		e.cache.ReplenishBatch(req.Key, localGranted, time.Minute)
+		e.cache.ReplenishBatchWithRemote(req.Key, localGranted, lease.Remaining, ttl)
 	} else {
 		e.cache.ClearRefilling(req.Key)
 	}
 
 	return core.Decision{
 		Allowed:    true,
-		Remaining:  lease.Remaining,
+		Remaining:  lease.Remaining + localGranted,
 		ResetAfter: 0,
 		TierUsed:   core.TierRemote,
 		Reason:     "OK_REMOTE_TIER",
 	}, nil
 }
 
+func (e *Engine) tryScheduleRefill(req core.Request) {
+	if e.bgCtx.Err() != nil {
+		e.cache.ClearRefilling(req.Key)
+		return
+	}
+	select {
+	case e.bgSem <- struct{}{}:
+		e.bgWg.Add(1)
+		go e.asyncRefill(req)
+	default:
+		e.cache.ClearRefilling(req.Key)
+	}
+}
+
 func (e *Engine) asyncRefill(req core.Request) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer e.bgWg.Done()
+	defer func() { <-e.bgSem }()
+
+	ctx, cancel := context.WithTimeout(e.bgCtx, asyncRefillBudget)
 	defer cancel()
 
 	if !e.breaker.Allow() {
@@ -157,9 +233,13 @@ func (e *Engine) asyncRefill(req core.Request) {
 		batchSize = req.Capacity
 	}
 
-	lease, err := e.store.AcquireLease(ctx, req.Key, 0, batchSize, req.Capacity, req.RefillRate, time.Minute)
+	ttl := computeTTL(req.Capacity, req.RefillRate)
+
+	lease, err := e.store.AcquireLease(ctx, req.Key, 0, batchSize, req.Capacity, req.RefillRate, ttl)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) {
+			e.breaker.ReleaseCanary()
+		} else {
 			e.breaker.RecordFailure()
 		}
 		e.cache.ClearRefilling(req.Key)
@@ -168,14 +248,47 @@ func (e *Engine) asyncRefill(req core.Request) {
 
 	e.breaker.RecordSuccess()
 	if lease.GrantedTokens > 0 {
-		e.cache.ReplenishBatch(req.Key, lease.GrantedTokens, time.Minute)
+		e.cache.ReplenishBatchWithRemote(req.Key, lease.GrantedTokens, lease.Remaining, ttl)
 	} else {
 		e.cache.ClearRefilling(req.Key)
 	}
 }
 
+func (e *Engine) getOrCreateFallbackBucket(req core.Request) *tokenbucket.Bucket {
+	e.fallbackMu.Lock()
+	defer e.fallbackMu.Unlock()
+
+	if b, ok := e.fallbackBuckets[req.Key]; ok {
+		return b
+	}
+	b := tokenbucket.NewBucket(req.Capacity, req.RefillRate, e.clock)
+	e.fallbackBuckets[req.Key] = b
+	return b
+}
+
 func (e *Engine) handleFallback(req core.Request, reason string) (core.Decision, error) {
 	if req.Criticality == core.CriticalityStandard {
+		if req.Capacity > 0 {
+			bucket := e.getOrCreateFallbackBucket(req)
+			allowed, remaining, resetAfter := bucket.Take(req.Cost)
+			if !allowed {
+				return core.Decision{
+					Allowed:    false,
+					Remaining:  remaining,
+					ResetAfter: resetAfter,
+					TierUsed:   core.TierFallback,
+					Reason:     "FAIL_OPEN_LOCAL_CAP_EXCEEDED: " + reason,
+				}, nil
+			}
+			return core.Decision{
+				Allowed:    true,
+				Remaining:  remaining,
+				ResetAfter: 0,
+				TierUsed:   core.TierFallback,
+				Reason:     "FAIL_OPEN_DEGRADED: " + reason,
+			}, nil
+		}
+
 		return core.Decision{
 			Allowed:    true,
 			Remaining:  0,

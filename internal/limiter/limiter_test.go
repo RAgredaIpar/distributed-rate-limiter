@@ -321,18 +321,21 @@ func TestTwoTierAsyncRefill(t *testing.T) {
 		t.Fatalf("expected TierLocal allowed, got allowed=%v tier=%s err=%v", dec.Allowed, dec.TierUsed, err)
 	}
 
-	// Wait for async refill to complete
-	select {
-	case <-refillDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for async refill")
+	// Wait for async refill to complete and replenish the local cache (avoid race with mock signaling)
+	deadline := time.Now().Add(2 * time.Second)
+	var tokens int64
+	var exists bool
+	for time.Now().Before(deadline) {
+		tokens, exists = cache.GetTokens("tenant:refill")
+		if exists && tokens >= 20 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-
-	// Tokens should now be 3 + 20 = 23
-	tokens, exists := cache.GetTokens("tenant:refill")
 	if !exists || tokens < 20 {
 		t.Fatalf("expected cache to have at least 20 tokens after refill, got %d (exists=%v)", tokens, exists)
 	}
+	engine.Close()
 }
 
 func TestTwoTierAsyncRefillErrorClearsRefilling(t *testing.T) {
@@ -551,6 +554,128 @@ func TestTwoTierEngineContextCancellationDoesNotTripBreaker(t *testing.T) {
 	}
 }
 
+func TestTwoTierEngineValidation(t *testing.T) {
+	clock := core.NewSystemClock()
+	engine := NewEngine(NewShardedCache(8, clock), &mockRemoteStore{}, circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{}, clock), clock)
+	defer engine.Close()
+
+	badRequests := []core.Request{
+		{Key: "", Cost: 1, Capacity: 10, RefillRate: 1},
+		{Key: "k", Cost: -1, Capacity: 10, RefillRate: 1},
+		{Key: "k", Cost: 1, Capacity: -5, RefillRate: 1},
+		{Key: "k", Cost: 1, Capacity: 10, RefillRate: -2},
+	}
+
+	for i, req := range badRequests {
+		_, err := engine.Allow(context.Background(), req)
+		if !errors.Is(err, core.ErrInvalidRequest) {
+			t.Fatalf("case %d: expected ErrInvalidRequest, got %v", i, err)
+		}
+	}
+}
+
+func TestTwoTierEngineRemainingContinuity(t *testing.T) {
+	clock := core.NewSystemClock()
+	cache := NewShardedCache(8, clock)
+	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{}, clock)
+	store := &mockRemoteStore{
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+			// Global capacity 100, grant batch of 10 -> 90 left in Redis
+			return core.LeaseResult{GrantedTokens: 10, Remaining: 90}, nil
+		},
+	}
+	engine := NewEngine(cache, store, breaker, clock)
+	defer engine.Close()
+
+	req := core.Request{Key: "tenant:cont", Cost: 1, Capacity: 100, RefillRate: 10, BatchSize: 10}
+	d1, err := engine.Allow(context.Background(), req)
+	if err != nil || !d1.Allowed || d1.TierUsed != core.TierRemote || d1.Remaining != 99 {
+		t.Fatalf("expected remote allowed remaining=99, got %+v err=%v", d1, err)
+	}
+	d2, err := engine.Allow(context.Background(), req)
+	if err != nil || !d2.Allowed || d2.TierUsed != core.TierLocal || d2.Remaining != 98 {
+		t.Fatalf("expected local allowed remaining=98, got %+v err=%v", d2, err)
+	}
+}
+
+func TestTwoTierEngineHalfOpenCanceledCanaryReleasesGate(t *testing.T) {
+	clock := &mockClock{current: time.Unix(5000, 0)}
+	cache := NewShardedCache(8, clock)
+	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{
+		FailureThreshold: 1,
+		CooldownDuration: 5 * time.Second,
+	}, clock)
+	store := &mockRemoteStore{
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+			return core.LeaseResult{}, errors.New("redis down")
+		},
+	}
+	engine := NewEngine(cache, store, breaker, clock)
+	defer engine.Close()
+
+	// Trip breaker to Open
+	_, _ = engine.Allow(context.Background(), core.Request{Key: "k", Cost: 1, Capacity: 10, BatchSize: 5})
+	if breaker.State() != core.StateOpen {
+		t.Fatalf("expected Open, got %s", breaker.State())
+	}
+
+	// Advance past cooldown -> HalfOpen
+	clock.Advance(6 * time.Second)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	store.acquireFunc = func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		return core.LeaseResult{}, ctx.Err()
+	}
+
+	// Canceled canary must release the gate so the next probe can recover the breaker.
+	_, _ = engine.Allow(canceledCtx, core.Request{Key: "k", Cost: 1, Capacity: 10, BatchSize: 5})
+	if breaker.State() != core.StateHalfOpen {
+		t.Fatalf("expected HalfOpen after canceled canary, got %s", breaker.State())
+	}
+
+	store.acquireFunc = func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		return core.LeaseResult{GrantedTokens: 5, Remaining: 5}, nil
+	}
+	dec, err := engine.Allow(context.Background(), core.Request{Key: "k", Cost: 1, Capacity: 10, BatchSize: 5})
+	if err != nil || !dec.Allowed || dec.TierUsed != core.TierRemote {
+		t.Fatalf("expected recovery probe to succeed on TierRemote, got %+v err=%v", dec, err)
+	}
+	if breaker.State() != core.StateClosed {
+		t.Fatalf("expected breaker Closed after recovery, got %s", breaker.State())
+	}
+}
+
+func TestTwoTierEngineFailOpenLocalCap(t *testing.T) {
+	clock := &mockClock{current: time.Unix(6000, 0)}
+	cache := NewShardedCache(8, clock)
+	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{
+		FailureThreshold: 1,
+		CooldownDuration: time.Minute,
+	}, clock)
+	store := &mockRemoteStore{
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+			return core.LeaseResult{}, errors.New("redis down")
+		},
+	}
+	engine := NewEngine(cache, store, breaker, clock)
+	defer engine.Close()
+
+	req := core.Request{Key: "tenant:cap", Cost: 2, Capacity: 4, RefillRate: 0, BatchSize: 2, Criticality: core.CriticalityStandard}
+	d1, _ := engine.Allow(context.Background(), req)
+	d2, _ := engine.Allow(context.Background(), req)
+	d3, _ := engine.Allow(context.Background(), req)
+
+	if !d1.Allowed || d1.TierUsed != core.TierFallback {
+		t.Fatalf("expected 1st fallback allowed, got %+v", d1)
+	}
+	if !d2.Allowed || d2.TierUsed != core.TierFallback {
+		t.Fatalf("expected 2nd fallback allowed, got %+v", d2)
+	}
+	if d3.Allowed || d3.TierUsed != core.TierFallback {
+		t.Fatalf("expected 3rd fallback blocked by emergency local cap, got %+v", d3)
+	}
+}
+
 func BenchmarkParallelAllow(b *testing.B) {
 	clock := core.NewSystemClock()
 	cache := NewShardedCache(64, clock)
@@ -562,6 +687,41 @@ func BenchmarkParallelAllow(b *testing.B) {
 	keys := make([]string, keyCount)
 	for i := 0; i < keyCount; i++ {
 		keys[i] = fmt.Sprintf("tenant:bench:allow:%d", i)
+		cache.ReplenishBatch(keys[i], 1_000_000_000, time.Hour)
+	}
+
+	ctx := context.Background()
+	b.ResetTimer()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := 0
+		for pb.Next() {
+			_, _ = engine.Allow(ctx, core.Request{
+				Key:         keys[idx%keyCount],
+				Cost:        1,
+				Capacity:    1_000_000_000,
+				RefillRate:  1000,
+				BatchSize:   100,
+				Criticality: core.CriticalityStandard,
+			})
+			idx++
+		}
+	})
+}
+
+func BenchmarkParallelAllowWithMetrics(b *testing.B) {
+	clock := core.NewSystemClock()
+	cache := NewShardedCache(64, clock)
+	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{}, clock)
+	store := &mockRemoteStore{}
+	reg := prometheus.NewRegistry()
+	metrics := telemetry.NewMetricsCollectorWithRegistry(reg)
+	engine := NewEngine(cache, store, breaker, clock).WithMetrics(metrics)
+
+	const keyCount = 1024
+	keys := make([]string, keyCount)
+	for i := 0; i < keyCount; i++ {
+		keys[i] = fmt.Sprintf("tenant:bench:metrics:%d", i)
 		cache.ReplenishBatch(keys[i], 1_000_000_000, time.Hour)
 	}
 
