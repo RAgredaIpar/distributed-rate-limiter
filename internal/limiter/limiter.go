@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sync"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core/tokenbucket"
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const (
@@ -36,6 +39,7 @@ type Engine struct {
 	breaker core.CircuitBreaker
 	clock   core.Clock
 	metrics *telemetry.MetricsCollector
+	logger  *slog.Logger
 
 	fallbackMu      sync.Mutex
 	fallbackBuckets map[string]fallbackEntry
@@ -73,6 +77,12 @@ func (e *Engine) WithMetrics(m *telemetry.MetricsCollector) *Engine {
 	if m != nil {
 		m.RecordCircuitState(e.breaker.State())
 	}
+	return e
+}
+
+// WithLogger attaches a structured logger used for fallback and circuit breaker events.
+func (e *Engine) WithLogger(l *slog.Logger) *Engine {
+	e.logger = l
 	return e
 }
 
@@ -159,7 +169,7 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 
 	// 2. Cache miss or insufficient local tokens: verify Circuit Breaker
 	if !e.breaker.Allow() {
-		return e.handleFallback(req, "CIRCUIT_BREAKER_OPEN")
+		return e.handleFallback(ctx, req, "CIRCUIT_BREAKER_OPEN")
 	}
 
 	// Ensure batch size can fulfill at least the requested cost
@@ -174,15 +184,25 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 	ttl := computeTTL(req.Capacity, req.RefillRate)
 
 	// 3. Try Tier 2: Remote Store (Redis Lua lease)
-	lease, err := e.store.AcquireLease(ctx, req.Key, req.Cost, batchSize, req.Capacity, req.RefillRate, ttl)
+	redisCtx, redisSpan := telemetry.Tracer().Start(ctx, "ratelimit.redis.acquire_lease")
+	redisSpan.SetAttributes(
+		attribute.String("ratelimit.key", req.Key),
+		attribute.Int64("ratelimit.cost", req.Cost),
+		attribute.Int64("ratelimit.batch_size", batchSize),
+	)
+	lease, err := e.store.AcquireLease(redisCtx, req.Key, req.Cost, batchSize, req.Capacity, req.RefillRate, ttl)
 	if err != nil {
+		redisSpan.RecordError(err)
+		redisSpan.SetStatus(codes.Error, err.Error())
+		redisSpan.End()
 		if errors.Is(err, context.Canceled) {
 			e.breaker.ReleaseCanary()
 		} else {
 			e.breaker.RecordFailure()
 		}
-		return e.handleFallback(req, err.Error())
+		return e.handleFallback(ctx, req, err.Error())
 	}
+	redisSpan.End()
 
 	e.breaker.RecordSuccess()
 	e.clearFallbackBuckets()
@@ -302,43 +322,67 @@ func (e *Engine) getOrCreateFallbackBucket(req core.Request) *tokenbucket.Bucket
 	return b
 }
 
-func (e *Engine) handleFallback(req core.Request, reason string) (core.Decision, error) {
+func (e *Engine) handleFallback(ctx context.Context, req core.Request, reason string) (core.Decision, error) {
+	spanCtx, span := telemetry.Tracer().Start(ctx, "ratelimit.fallback")
+	defer span.End()
+
+	var decision core.Decision
 	if req.Criticality == core.CriticalityStandard {
 		if req.Capacity > 0 {
 			bucket := e.getOrCreateFallbackBucket(req)
 			allowed, remaining, resetAfter := bucket.Take(req.Cost)
 			if !allowed {
-				return core.Decision{
+				decision = core.Decision{
 					Allowed:    false,
 					Remaining:  remaining,
 					ResetAfter: resetAfter,
 					TierUsed:   core.TierFallback,
 					Reason:     "FAIL_OPEN_LOCAL_CAP_EXCEEDED: " + reason,
-				}, nil
+				}
+			} else {
+				decision = core.Decision{
+					Allowed:    true,
+					Remaining:  remaining,
+					ResetAfter: 0,
+					TierUsed:   core.TierFallback,
+					Reason:     "FAIL_OPEN_DEGRADED: " + reason,
+				}
 			}
-			return core.Decision{
+		} else {
+			decision = core.Decision{
 				Allowed:    true,
-				Remaining:  remaining,
+				Remaining:  0,
 				ResetAfter: 0,
 				TierUsed:   core.TierFallback,
 				Reason:     "FAIL_OPEN_DEGRADED: " + reason,
-			}, nil
+			}
 		}
-
-		return core.Decision{
-			Allowed:    true,
+	} else {
+		decision = core.Decision{
+			Allowed:    false,
 			Remaining:  0,
-			ResetAfter: 0,
+			ResetAfter: 5 * time.Second,
 			TierUsed:   core.TierFallback,
-			Reason:     "FAIL_OPEN_DEGRADED: " + reason,
-		}, nil
+			Reason:     "FAIL_CLOSED_CRITICAL_BLOCKED: " + reason,
+		}
 	}
 
-	return core.Decision{
-		Allowed:    false,
-		Remaining:  0,
-		ResetAfter: 5 * time.Second,
-		TierUsed:   core.TierFallback,
-		Reason:     "FAIL_CLOSED_CRITICAL_BLOCKED: " + reason,
-	}, nil
+	span.SetAttributes(
+		attribute.String("ratelimit.criticality", string(req.Criticality)),
+		attribute.String("ratelimit.reason", decision.Reason),
+		attribute.Bool("ratelimit.allowed", decision.Allowed),
+	)
+	if e.logger != nil {
+		attrs := append(telemetry.TraceFields(spanCtx),
+			"key", req.Key,
+			"criticality", string(req.Criticality),
+			"allowed", decision.Allowed,
+			"tier", string(decision.TierUsed),
+			"reason", decision.Reason,
+			"breaker_state", string(e.breaker.State()),
+		)
+		e.logger.WarnContext(spanCtx, "rate limiter fallback triggered", attrs...)
+	}
+
+	return decision, nil
 }

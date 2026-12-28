@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -42,7 +40,10 @@ func parseRedisAddrs(raw string) []string {
 }
 
 func main() {
+	logger := telemetry.NewLogger(os.Getenv("LOG_LEVEL"))
+
 	redisAddrs := parseRedisAddrs(os.Getenv("REDIS_ADDR"))
+	redisPassword := os.Getenv("REDIS_PASSWORD")
 	httpPort := os.Getenv("HTTP_PORT")
 	if httpPort == "" {
 		httpPort = "8080"
@@ -52,8 +53,15 @@ func main() {
 		grpcPort = "9090"
 	}
 
+	shutdownTracing, err := telemetry.InitTracing(context.Background())
+	if err != nil {
+		logger.Warn("failed to initialize OpenTelemetry tracing; continuing without OTLP export", "error", err.Error())
+		shutdownTracing = func(context.Context) error { return nil }
+	}
+
 	redisClient := goredis.NewUniversalClient(&goredis.UniversalOptions{
 		Addrs:        redisAddrs,
+		Password:     redisPassword,
 		DialTimeout:  500 * time.Millisecond,
 		ReadTimeout:  250 * time.Millisecond,
 		WriteTimeout: 250 * time.Millisecond,
@@ -72,7 +80,7 @@ func main() {
 	}, clock)
 
 	metrics := telemetry.NewMetricsCollector()
-	engine := limiter.NewEngine(cache, store, breaker, clock).WithMetrics(metrics)
+	engine := limiter.NewEngine(cache, store, breaker, clock).WithMetrics(metrics).WithLogger(logger)
 
 	httpServer := &http.Server{
 		Addr:              ":" + httpPort,
@@ -84,22 +92,25 @@ func main() {
 
 	grpcLis, err := net.Listen("tcp", ":"+grpcPort)
 	if err != nil {
-		log.Fatalf("Failed to listen on gRPC port %s: %v", grpcPort, err)
+		logger.Error("failed to listen on gRPC port", "port", grpcPort, "error", err.Error())
+		os.Exit(1)
 	}
 	grpcServer := grpc.NewServer()
 	ratelimitv1.RegisterRateLimiterServer(grpcServer, servergrpc.NewHandler(engine))
 
 	go func() {
-		log.Printf("Rate Limiter HTTP Service listening on port %s", httpPort)
+		logger.Info("rate limiter HTTP server listening", "port", httpPort)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("HTTP server error: %v", err)
+			logger.Error("HTTP server error", "error", err.Error())
+			os.Exit(1)
 		}
 	}()
 
 	go func() {
-		log.Printf("Rate Limiter gRPC Service listening on port %s", grpcPort)
+		logger.Info("rate limiter gRPC server listening", "port", grpcPort)
 		if err := grpcServer.Serve(grpcLis); err != nil {
-			log.Fatalf("gRPC server error: %v", err)
+			logger.Error("gRPC server error", "error", err.Error())
+			os.Exit(1)
 		}
 	}()
 
@@ -110,7 +121,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
-		log.Printf("HTTP server shutdown error: %v", err)
+		logger.Error("HTTP server shutdown error", "error", err.Error())
 	}
 	grpcDone := make(chan struct{})
 	go func() {
@@ -120,7 +131,7 @@ func main() {
 	select {
 	case <-grpcDone:
 	case <-ctx.Done():
-		log.Printf("gRPC graceful stop timed out; forcing stop")
+		logger.Warn("gRPC graceful stop timed out; forcing stop")
 		grpcServer.Stop()
 		<-grpcDone
 	}
@@ -128,7 +139,10 @@ func main() {
 	<-janitorDone
 	engine.Close()
 	if err := redisClient.Close(); err != nil {
-		log.Printf("Redis client close error: %v", err)
+		logger.Error("Redis client close error", "error", err.Error())
 	}
-	fmt.Println("Server gracefully stopped.")
+	if err := shutdownTracing(ctx); err != nil {
+		logger.Error("OpenTelemetry tracing shutdown error", "error", err.Error())
+	}
+	logger.Info("server gracefully stopped")
 }

@@ -8,8 +8,14 @@ import (
 	"strings"
 
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	"github.com/RAgredaIpar/distributed-rate-limiter/internal/telemetry"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // CheckRequestPayload represents the JSON request body for the /v1/check endpoint.
@@ -72,7 +78,11 @@ func NewGatewayHandlerWithGatherer(limiter core.Limiter, gatherer prometheus.Gat
 			crit = core.CriticalityCritical
 		}
 
-		decision, err := limiter.Allow(r.Context(), core.Request{
+		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx, span := telemetry.Tracer().Start(ctx, "POST /v1/check", trace.WithSpanKind(trace.SpanKindServer))
+		defer span.End()
+
+		decision, err := limiter.Allow(ctx, core.Request{
 			Key:         payload.Key,
 			Cost:        payload.Cost,
 			Capacity:    payload.Capacity,
@@ -81,20 +91,31 @@ func NewGatewayHandlerWithGatherer(limiter core.Limiter, gatherer prometheus.Gat
 			Criticality: crit,
 		})
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			if errors.Is(err, core.ErrInvalidRequest) {
+				span.SetAttributes(attribute.Int("http.response.status_code", http.StatusBadRequest))
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json")
+		statusCode := http.StatusOK
 		if !decision.Allowed {
-			w.WriteHeader(http.StatusTooManyRequests)
-		} else {
-			w.WriteHeader(http.StatusOK)
+			statusCode = http.StatusTooManyRequests
 		}
+		span.SetAttributes(
+			attribute.String("ratelimit.tier", string(decision.TierUsed)),
+			attribute.Bool("ratelimit.allowed", decision.Allowed),
+			attribute.String("ratelimit.criticality", string(crit)),
+			attribute.Int("http.response.status_code", statusCode),
+		)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
 
 		_ = json.NewEncoder(w).Encode(decision)
 	})
