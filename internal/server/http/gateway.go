@@ -2,9 +2,12 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -19,11 +22,19 @@ type CheckRequestPayload struct {
 }
 
 // NewGatewayHandler initializes and returns an HTTP handler configured with
-// health checks, Prometheus metrics, and the rate limiter verification endpoint.
+// health checks, default Prometheus metrics, and the rate limiter verification endpoint.
 func NewGatewayHandler(limiter core.Limiter) http.Handler {
+	return NewGatewayHandlerWithGatherer(limiter, prometheus.DefaultGatherer)
+}
+
+// NewGatewayHandlerWithGatherer initializes an HTTP gateway exposing /metrics from the provided gatherer.
+func NewGatewayHandlerWithGatherer(limiter core.Limiter, gatherer prometheus.Gatherer) http.Handler {
 	mux := http.NewServeMux()
 
-	mux.Handle("/metrics", promhttp.Handler())
+	if gatherer == nil {
+		gatherer = prometheus.DefaultGatherer
+	}
+	mux.Handle("/metrics", promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -40,12 +51,17 @@ func NewGatewayHandler(limiter core.Limiter) http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var payload CheckRequestPayload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
 		crit := core.CriticalityStandard
-		if payload.Criticality == string(core.CriticalityCritical) {
+		if strings.EqualFold(payload.Criticality, string(core.CriticalityCritical)) {
 			crit = core.CriticalityCritical
 		}
 
@@ -58,6 +74,10 @@ func NewGatewayHandler(limiter core.Limiter) http.Handler {
 			Criticality: crit,
 		})
 		if err != nil {
+			if errors.Is(err, core.ErrInvalidRequest) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

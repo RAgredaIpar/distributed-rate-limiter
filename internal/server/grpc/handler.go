@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 	ratelimitv1 "github.com/RAgredaIpar/distributed-rate-limiter/proto/ratelimit/v1"
@@ -46,6 +47,9 @@ func (h *Handler) Check(ctx context.Context, in *ratelimitv1.CheckRequest) (*rat
 
 	decision, err := h.limiter.Allow(ctx, req)
 	if err != nil {
+		if errors.Is(err, core.ErrInvalidRequest) {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid request: %v", err)
+		}
 		return nil, status.Errorf(codes.Internal, "rate limiting evaluation failed: %v", err)
 	}
 

@@ -15,6 +15,7 @@ import (
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/circuitbreaker"
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/core"
 	"github.com/RAgredaIpar/distributed-rate-limiter/internal/limiter"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type dummyStore struct{}
@@ -147,13 +148,14 @@ func TestHTTPCheckPayloadTooLarge(t *testing.T) {
 	mock := &mockLimiter{}
 	handler := NewGatewayHandler(mock)
 
-	largeBody := bytes.Repeat([]byte("a"), (1<<20)+100)
+	largeBody := append([]byte(`{"key":"`), bytes.Repeat([]byte("a"), (1<<20)+100)...)
+	largeBody = append(largeBody, []byte(`"}`)...)
 	req := httptest.NewRequest(http.MethodPost, "/v1/check", bytes.NewReader(largeBody))
 	rr := httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 Bad Request for oversized payload, got %d", rr.Code)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large for oversized payload, got %d", rr.Code)
 	}
 }
 
@@ -215,5 +217,53 @@ func TestHTTPCheckCriticalityParsing(t *testing.T) {
 	}
 	if mock.lastReq.Criticality != core.CriticalityCritical {
 		t.Fatalf("expected CriticalityCritical, got %v", mock.lastReq.Criticality)
+	}
+
+	// Case-insensitive "CRITICAL"
+	upperPayload, _ := json.Marshal(map[string]interface{}{
+		"key":         "srv:payment",
+		"cost":        1,
+		"capacity":    10,
+		"criticality": "CRITICAL",
+	})
+	reqUpper := httptest.NewRequest(http.MethodPost, "/v1/check", bytes.NewReader(upperPayload))
+	rrUpper := httptest.NewRecorder()
+	handler.ServeHTTP(rrUpper, reqUpper)
+	if rrUpper.Code != http.StatusOK || mock.lastReq.Criticality != core.CriticalityCritical {
+		t.Fatalf("expected case-insensitive CRITICAL to map to CriticalityCritical, got code=%d crit=%v", rrUpper.Code, mock.lastReq.Criticality)
+	}
+}
+
+func TestHTTPCheckInvalidRequestReturns400(t *testing.T) {
+	mock := &mockLimiter{
+		err: core.ErrInvalidRequest,
+	}
+	handler := NewGatewayHandler(mock)
+
+	payload, _ := json.Marshal(CheckRequestPayload{Key: ""})
+	req := httptest.NewRequest(http.MethodPost, "/v1/check", bytes.NewReader(payload))
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for ErrInvalidRequest, got %d", rr.Code)
+	}
+}
+
+func TestHTTPGatewayWithCustomGatherer(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	g := prometheus.NewGauge(prometheus.GaugeOpts{Name: "custom_test_gauge", Help: "test"})
+	g.Set(42)
+	reg.MustRegister(g)
+
+	handler := NewGatewayHandlerWithGatherer(&mockLimiter{}, reg)
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "custom_test_gauge 42") {
+		t.Fatalf("expected custom_test_gauge 42 in metrics output, got %s", rr.Body.String())
 	}
 }

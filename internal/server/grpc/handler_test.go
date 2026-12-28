@@ -228,6 +228,23 @@ func TestHandlerCheckLimiterInternalError(t *testing.T) {
 	}
 }
 
+func TestHandlerCheckInvalidRequest(t *testing.T) {
+	mock := &mockLimiter{
+		allowFunc: func(ctx context.Context, req core.Request) (core.Decision, error) {
+			return core.Decision{}, core.ErrInvalidRequest
+		},
+	}
+
+	h := NewHandler(mock)
+	resp, err := h.Check(context.Background(), &ratelimitv1.CheckRequest{Key: ""})
+	if resp != nil {
+		t.Fatalf("expected nil response, got %+v", resp)
+	}
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument error, got code=%s err=%v", status.Code(err), err)
+	}
+}
+
 func TestHandlerRegisterWithGRPCServer(t *testing.T) {
 	server := grpc.NewServer()
 	h := NewHandler(&mockLimiter{})
