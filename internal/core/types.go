@@ -2,8 +2,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrInvalidRequest is returned when a rate-limiting request fails parameter validation.
+var ErrInvalidRequest = errors.New("invalid request")
 
 // Tier represents the rate-limiting tier that processed the request.
 type Tier string
@@ -39,11 +43,11 @@ type Request struct {
 
 // Decision represents the outcome of evaluating a rate-limiting request.
 type Decision struct {
-	Allowed    bool
-	Remaining  int64
-	ResetAfter time.Duration
-	TierUsed   Tier
-	Reason     string
+	Allowed    bool          `json:"allowed"`
+	Remaining  int64         `json:"remaining"`
+	ResetAfter time.Duration `json:"resetAfter"`
+	TierUsed   Tier          `json:"tierUsed"`
+	Reason     string        `json:"reason"`
 }
 
 // Limiter is the primary entrypoint contract for checking whether requests are allowed.
@@ -81,6 +85,7 @@ type CircuitBreaker interface {
 	Allow() bool
 	RecordSuccess()
 	RecordFailure()
+	ReleaseCanary()
 	State() BreakerState
 }
 

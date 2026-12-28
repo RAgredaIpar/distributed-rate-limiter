@@ -33,6 +33,7 @@ type dummyBreaker struct{}
 func (b *dummyBreaker) Allow() bool         { return true }
 func (b *dummyBreaker) RecordSuccess()      {}
 func (b *dummyBreaker) RecordFailure()      {}
+func (b *dummyBreaker) ReleaseCanary()      {}
 func (b *dummyBreaker) State() BreakerState { return StateClosed }
 
 var (

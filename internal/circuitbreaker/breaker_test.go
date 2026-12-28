@@ -285,3 +285,44 @@ func TestCircuitBreakerHalfOpenSingleCanaryGuard(t *testing.T) {
 		t.Fatal("expected Allow()=false in Open state")
 	}
 }
+
+func TestCircuitBreakerHalfOpenReleaseCanary(t *testing.T) {
+	clock := &mockClock{now: time.Now()}
+	cb := NewCircuitBreaker(BreakerConfig{
+		FailureThreshold: 1,
+		CooldownDuration: 5 * time.Second,
+	}, clock)
+
+	// Trip to Open and advance to HalfOpen
+	cb.RecordFailure()
+	if cb.State() != core.StateOpen {
+		t.Fatalf("expected Open, got %s", cb.State())
+	}
+	clock.Advance(6 * time.Second)
+
+	// First canary acquired
+	if !cb.Allow() {
+		t.Fatal("expected first canary probe to be allowed")
+	}
+	// Blocked while in flight
+	if cb.Allow() {
+		t.Fatal("expected second probe to be blocked while canary is in flight")
+	}
+
+	// Simulate canceled canary releasing the gate
+	cb.ReleaseCanary()
+	if cb.State() != core.StateHalfOpen {
+		t.Fatalf("expected breaker to remain HalfOpen after ReleaseCanary, got %s", cb.State())
+	}
+
+	// Another probe should now be allowed
+	if !cb.Allow() {
+		t.Fatal("expected new canary probe to be allowed after ReleaseCanary")
+	}
+
+	// Succeeding should transition to Closed
+	cb.RecordSuccess()
+	if cb.State() != core.StateClosed {
+		t.Fatalf("expected Closed after canary success, got %s", cb.State())
+	}
+}

@@ -31,22 +31,42 @@ func TestMetricsCollection(t *testing.T) {
 		familyMap[mf.GetName()] = mf
 	}
 
-	// 1. Verify ratelimit_requests_total
+	// 1. Verify ratelimit_requests_total (all 6 tier x allowed series pre-initialized)
 	reqMF, ok := familyMap["ratelimit_requests_total"]
 	if !ok {
 		t.Fatalf("metric family ratelimit_requests_total not found")
 	}
-	if len(reqMF.GetMetric()) != 2 {
-		t.Fatalf("expected 2 metric series for requests_total, got %d", len(reqMF.GetMetric()))
+	if len(reqMF.GetMetric()) != 6 {
+		t.Fatalf("expected 6 pre-initialized metric series for requests_total, got %d", len(reqMF.GetMetric()))
+	}
+	var localAllowed, remoteDenied float64
+	for _, m := range reqMF.GetMetric() {
+		var tier, allowed string
+		for _, label := range m.GetLabel() {
+			if label.GetName() == "tier" {
+				tier = label.GetValue()
+			} else if label.GetName() == "allowed" {
+				allowed = label.GetValue()
+			}
+		}
+		if tier == string(core.TierLocal) && allowed == "true" {
+			localAllowed = m.GetCounter().GetValue()
+		}
+		if tier == string(core.TierRemote) && allowed == "false" {
+			remoteDenied = m.GetCounter().GetValue()
+		}
+	}
+	if localAllowed != 1 || remoteDenied != 1 {
+		t.Fatalf("expected local/true=1 and remote/false=1, got %v and %v", localAllowed, remoteDenied)
 	}
 
-	// 2. Verify ratelimit_latency_seconds
+	// 2. Verify ratelimit_latency_seconds (all 3 tier series pre-initialized)
 	latencyMF, ok := familyMap["ratelimit_latency_seconds"]
 	if !ok {
 		t.Fatalf("metric family ratelimit_latency_seconds not found")
 	}
-	if len(latencyMF.GetMetric()) != 2 {
-		t.Fatalf("expected 2 metric series for latency_seconds, got %d", len(latencyMF.GetMetric()))
+	if len(latencyMF.GetMetric()) != 3 {
+		t.Fatalf("expected 3 pre-initialized metric series for latency_seconds, got %d", len(latencyMF.GetMetric()))
 	}
 
 	// 3. Verify ratelimit_circuit_breaker_state

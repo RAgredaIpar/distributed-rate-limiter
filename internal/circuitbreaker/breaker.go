@@ -103,6 +103,17 @@ func (b *Breaker) RecordFailure() {
 	}
 }
 
+// ReleaseCanary releases the HalfOpen canary probe gate without altering state or failure counts,
+// preventing the breaker from stalling when a probe is canceled by the caller.
+func (b *Breaker) ReleaseCanary() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.state == core.StateHalfOpen {
+		b.canaryInFlight = false
+	}
+}
+
 // State returns the current BreakerState, accounting for cooldown elapsed in StateOpen.
 func (b *Breaker) State() core.BreakerState {
 	b.mu.Lock()
