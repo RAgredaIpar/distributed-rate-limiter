@@ -14,11 +14,18 @@ import (
 )
 
 const (
-	defaultTTL        = time.Minute
-	maxTTL            = 24 * time.Hour
-	maxAsyncRefills   = 128
-	asyncRefillBudget = 2 * time.Second
+	defaultTTL         = time.Minute
+	maxTTL             = 24 * time.Hour
+	maxAsyncRefills    = 128
+	maxFallbackBuckets = 10000
+	asyncRefillBudget  = 2 * time.Second
 )
+
+type fallbackEntry struct {
+	bucket     *tokenbucket.Bucket
+	capacity   int64
+	refillRate float64
+}
 
 var _ core.Limiter = (*Engine)(nil)
 
@@ -31,8 +38,10 @@ type Engine struct {
 	metrics *telemetry.MetricsCollector
 
 	fallbackMu      sync.Mutex
-	fallbackBuckets map[string]*tokenbucket.Bucket
+	fallbackBuckets map[string]fallbackEntry
 
+	bgMu     sync.Mutex
+	closed   bool
 	bgWg     sync.WaitGroup
 	bgSem    chan struct{}
 	bgCtx    context.Context
@@ -51,7 +60,7 @@ func NewEngine(cache *ShardedCache, store core.RemoteStore, breaker core.Circuit
 		store:           store,
 		breaker:         breaker,
 		clock:           clock,
-		fallbackBuckets: make(map[string]*tokenbucket.Bucket),
+		fallbackBuckets: make(map[string]fallbackEntry),
 		bgSem:           make(chan struct{}, maxAsyncRefills),
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
@@ -68,8 +77,14 @@ func (e *Engine) WithMetrics(m *telemetry.MetricsCollector) *Engine {
 }
 
 // Close cancels in-flight background refill goroutines and waits for them to exit cleanly.
+// It is safe to call multiple times or concurrently with Allow.
 func (e *Engine) Close() {
-	e.bgCancel()
+	e.bgMu.Lock()
+	if !e.closed {
+		e.closed = true
+		e.bgCancel()
+	}
+	e.bgMu.Unlock()
 	e.bgWg.Wait()
 }
 
@@ -170,6 +185,7 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 	}
 
 	e.breaker.RecordSuccess()
+	e.clearFallbackBuckets()
 
 	if lease.GrantedTokens < req.Cost {
 		e.cache.ClearRefilling(req.Key)
@@ -200,15 +216,19 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 }
 
 func (e *Engine) tryScheduleRefill(req core.Request) {
-	if e.bgCtx.Err() != nil {
+	e.bgMu.Lock()
+	if e.closed {
+		e.bgMu.Unlock()
 		e.cache.ClearRefilling(req.Key)
 		return
 	}
 	select {
 	case e.bgSem <- struct{}{}:
 		e.bgWg.Add(1)
+		e.bgMu.Unlock()
 		go e.asyncRefill(req)
 	default:
+		e.bgMu.Unlock()
 		e.cache.ClearRefilling(req.Key)
 	}
 }
@@ -247,6 +267,7 @@ func (e *Engine) asyncRefill(req core.Request) {
 	}
 
 	e.breaker.RecordSuccess()
+	e.clearFallbackBuckets()
 	if lease.GrantedTokens > 0 {
 		e.cache.ReplenishBatchWithRemote(req.Key, lease.GrantedTokens, lease.Remaining, ttl)
 	} else {
@@ -254,15 +275,30 @@ func (e *Engine) asyncRefill(req core.Request) {
 	}
 }
 
+func (e *Engine) clearFallbackBuckets() {
+	e.fallbackMu.Lock()
+	if len(e.fallbackBuckets) > 0 {
+		clear(e.fallbackBuckets)
+	}
+	e.fallbackMu.Unlock()
+}
+
 func (e *Engine) getOrCreateFallbackBucket(req core.Request) *tokenbucket.Bucket {
 	e.fallbackMu.Lock()
 	defer e.fallbackMu.Unlock()
 
-	if b, ok := e.fallbackBuckets[req.Key]; ok {
-		return b
+	if entry, ok := e.fallbackBuckets[req.Key]; ok && entry.capacity == req.Capacity && entry.refillRate == req.RefillRate {
+		return entry.bucket
+	}
+	if len(e.fallbackBuckets) >= maxFallbackBuckets {
+		e.fallbackBuckets = make(map[string]fallbackEntry)
 	}
 	b := tokenbucket.NewBucket(req.Capacity, req.RefillRate, e.clock)
-	e.fallbackBuckets[req.Key] = b
+	e.fallbackBuckets[req.Key] = fallbackEntry{
+		bucket:     b,
+		capacity:   req.Capacity,
+		refillRate: req.RefillRate,
+	}
 	return b
 }
 

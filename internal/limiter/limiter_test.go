@@ -676,6 +676,84 @@ func TestTwoTierEngineFailOpenLocalCap(t *testing.T) {
 	}
 }
 
+func TestTwoTierEngineFallbackBucketConfigChangeAndRecovery(t *testing.T) {
+	clock := &mockClock{current: time.Unix(7000, 0)}
+	cache := NewShardedCache(8, clock)
+	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{
+		FailureThreshold: 1,
+		CooldownDuration: 5 * time.Second,
+	}, clock)
+	store := &mockRemoteStore{
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+			return core.LeaseResult{}, errors.New("redis down")
+		},
+	}
+	engine := NewEngine(cache, store, breaker, clock)
+	defer engine.Close()
+
+	// Drain initial fallback bucket with capacity=1
+	d1, _ := engine.Allow(context.Background(), core.Request{Key: "tenant:cfg", Cost: 1, Capacity: 1, RefillRate: 0, BatchSize: 1})
+	d2, _ := engine.Allow(context.Background(), core.Request{Key: "tenant:cfg", Cost: 1, Capacity: 1, RefillRate: 0, BatchSize: 1})
+	if !d1.Allowed || d2.Allowed {
+		t.Fatalf("expected first allowed and second blocked, got d1=%+v d2=%+v", d1, d2)
+	}
+
+	// Changing capacity should replace the stale fallback bucket
+	d3, _ := engine.Allow(context.Background(), core.Request{Key: "tenant:cfg", Cost: 1, Capacity: 3, RefillRate: 0, BatchSize: 1})
+	if !d3.Allowed || d3.Remaining != 2 {
+		t.Fatalf("expected recreated bucket with remaining=2, got %+v", d3)
+	}
+
+	// Redis recovers -> fallbackBuckets must be cleared
+	clock.Advance(6 * time.Second)
+	store.acquireFunc = func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		return core.LeaseResult{GrantedTokens: 1, Remaining: 2}, nil
+	}
+	dRec, err := engine.Allow(context.Background(), core.Request{Key: "tenant:cfg", Cost: 1, Capacity: 3, RefillRate: 0, BatchSize: 1})
+	if err != nil || !dRec.Allowed || dRec.TierUsed != core.TierRemote {
+		t.Fatalf("expected recovery on TierRemote, got %+v err=%v", dRec, err)
+	}
+	engine.fallbackMu.Lock()
+	fallbackLen := len(engine.fallbackBuckets)
+	engine.fallbackMu.Unlock()
+	if fallbackLen != 0 {
+		t.Fatalf("expected fallbackBuckets cleared on recovery, got %d entries", fallbackLen)
+	}
+}
+
+func TestTwoTierEngineCloseIdempotentAndConcurrentSchedule(t *testing.T) {
+	clock := core.NewSystemClock()
+	cache := NewShardedCache(8, clock)
+	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{}, clock)
+	store := &mockRemoteStore{
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+			return core.LeaseResult{GrantedTokens: requestedBatch, Remaining: 100}, nil
+		},
+	}
+	engine := NewEngine(cache, store, breaker, clock)
+	cache.ReplenishBatch("tenant:close", 2, time.Minute)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = engine.Allow(context.Background(), core.Request{
+					Key:       "tenant:close",
+					Cost:      1,
+					Capacity:  100,
+					BatchSize: 2,
+				})
+			}
+		}()
+	}
+
+	engine.Close()
+	engine.Close() // idempotent
+	wg.Wait()
+}
+
 func BenchmarkParallelAllow(b *testing.B) {
 	clock := core.NewSystemClock()
 	cache := NewShardedCache(64, clock)

@@ -267,3 +267,23 @@ func TestHTTPGatewayWithCustomGatherer(t *testing.T) {
 		t.Fatalf("expected custom_test_gauge 42 in metrics output, got %s", rr.Body.String())
 	}
 }
+
+func TestHTTPCheckRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	handler := NewGatewayHandler(&mockLimiter{decision: core.Decision{Allowed: true}})
+
+	// Unknown field
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/check", strings.NewReader(`{"key":"a","refill_rate":1}`))
+	rr1 := httptest.NewRecorder()
+	handler.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown field, got %d", rr1.Code)
+	}
+
+	// Trailing JSON object
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/check", strings.NewReader(`{"key":"a"}{"key":"b"}`))
+	rr2 := httptest.NewRecorder()
+	handler.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON data, got %d", rr2.Code)
+	}
+}

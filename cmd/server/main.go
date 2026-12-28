@@ -57,14 +57,14 @@ func main() {
 		DialTimeout:  500 * time.Millisecond,
 		ReadTimeout:  250 * time.Millisecond,
 		WriteTimeout: 250 * time.Millisecond,
-		MaxRetries:   1,
+		MaxRetries:   -1,
 	})
 	store := redisstore.NewRedisStore(redisClient)
 
 	clock := core.NewSystemClock()
 	cache := limiter.NewShardedCache(64, clock)
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
-	cache.StartJanitor(janitorCtx, 30*time.Second)
+	janitorDone := cache.StartJanitor(janitorCtx, 30*time.Second)
 
 	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{
 		FailureThreshold: 5,
@@ -112,8 +112,20 @@ func main() {
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("HTTP server shutdown error: %v", err)
 	}
-	grpcServer.GracefulStop()
+	grpcDone := make(chan struct{})
+	go func() {
+		defer close(grpcDone)
+		grpcServer.GracefulStop()
+	}()
+	select {
+	case <-grpcDone:
+	case <-ctx.Done():
+		log.Printf("gRPC graceful stop timed out; forcing stop")
+		grpcServer.Stop()
+		<-grpcDone
+	}
 	janitorCancel()
+	<-janitorDone
 	engine.Close()
 	if err := redisClient.Close(); err != nil {
 		log.Printf("Redis client close error: %v", err)

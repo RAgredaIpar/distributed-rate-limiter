@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -238,6 +239,31 @@ func TestShardedCacheEvictionAndSmallBatchWatermark(t *testing.T) {
 	}
 	if cache.Len() != 2 {
 		t.Fatalf("expected 2 live entries remaining, got %d", cache.Len())
+	}
+}
+
+func TestShardedCacheStartJanitorStopsOnCancel(t *testing.T) {
+	clock := &mockClock{current: time.Unix(4000, 0)}
+	cache := NewShardedCache(8, clock)
+	cache.ReplenishBatch("tenant:janitor", 5, 1*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := cache.StartJanitor(ctx, 10*time.Millisecond)
+
+	clock.Advance(2 * time.Second)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && cache.Len() > 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("expected janitor to evict expired entry, len=%d", cache.Len())
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected janitor goroutine to stop after context cancel")
 	}
 }
 

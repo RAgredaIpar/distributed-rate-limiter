@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -49,14 +50,20 @@ func NewGatewayHandlerWithGatherer(limiter core.Limiter, gatherer prometheus.Gat
 		}
 
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
 		var payload CheckRequestPayload
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		if err := dec.Decode(&payload); err != nil {
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "unexpected trailing JSON data", http.StatusBadRequest)
 			return
 		}
 

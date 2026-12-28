@@ -117,11 +117,14 @@ func (c *ShardedCache) EvictExpired() int {
 }
 
 // StartJanitor launches a background goroutine that periodically calls EvictExpired until ctx is canceled.
-func (c *ShardedCache) StartJanitor(ctx context.Context, interval time.Duration) {
+// The returned channel is closed once the janitor goroutine has exited.
+func (c *ShardedCache) StartJanitor(ctx context.Context, interval time.Duration) <-chan struct{} {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -133,6 +136,7 @@ func (c *ShardedCache) StartJanitor(ctx context.Context, interval time.Duration)
 			}
 		}
 	}()
+	return done
 }
 
 // TryConsumeLocal attempts to deduct cost tokens from the local cache entry for key.
