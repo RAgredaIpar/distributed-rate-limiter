@@ -318,7 +318,7 @@ const file_proto_ratelimit_v1_ratelimit_proto_rawDesc = "" +
 	"TIER_REDIS\x10\x02\x12\x11\n" +
 	"\rTIER_FALLBACK\x10\x032O\n" +
 	"\vRateLimiter\x12@\n" +
-	"\x05Check\x12\x1a.ratelimit.v1.CheckRequest\x1a\x1b.ratelimit.v1.CheckResponseBDZBgithub.com/distributed-rate-limiter/proto/ratelimit/v1;ratelimitv1b\x06proto3"
+	"\x05Check\x12\x1a.ratelimit.v1.CheckRequest\x1a\x1b.ratelimit.v1.CheckResponseBPZNgithub.com/RAgredaIpar/distributed-rate-limiter/proto/ratelimit/v1;ratelimitv1b\x06proto3"
 
 var (
 	file_proto_ratelimit_v1_ratelimit_proto_rawDescOnce sync.Once

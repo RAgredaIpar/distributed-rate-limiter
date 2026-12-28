@@ -9,7 +9,7 @@ test-race:
 	go test ./cmd/... ./internal/... -v -race
 
 bench:
-	go test -bench=. -benchmem ./cmd/... ./internal/...
+	go test -run='^$$' -bench=. -benchmem ./cmd/... ./internal/...
 
 build:
 	go build -o bin/ratelimiter cmd/server/main.go

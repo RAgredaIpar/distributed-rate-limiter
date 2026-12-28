@@ -18,9 +18,9 @@ A naive centralized in-memory cache implementation uses a single `sync.RWMutex` 
 We implement a **64-Shard Mutex-Partitioned Cache** (`ShardedCache`):
 - **Partitioning Strategy:** The local cache divides the key namespace into $N = 64$ independent shards.
 - **Hash Distribution:** Each string key is mapped to a shard index using Fowler-Noll-Vo 1a (FNV-1a) 64-bit hashing:
-  $$\text{shardIndex} = \text{FNV-1a}(key) \pmod{64}$$
-  Because 64 is a power of two, this index calculation executes with a bitwise mask `hash & 63`.
-- **Independent Shard Mutexes:** Each shard encapsulates its own dedicated `sync.Mutex` and `map[string]*localBucket`.
+  $$\text{shardIndex} = \text{FNV-1a}(key) \pmod{N}$$
+  where $N$ defaults to 64 shards (`hash % numShards`), allowing custom shard counts at construction time.
+- **Two-Level Locking:** Each shard encapsulates its own `sync.RWMutex` protecting `map[string]*localEntry`, while each `localEntry` holds a dedicated `sync.Mutex` for fine-grained token updates and expiration checks. Shard read locks are released before acquiring the entry lock to prevent deadlocks and minimize contention.
 - **Granular Locking:** Operations on different keys that hash to different shards execute concurrently in parallel without lock contention or thread serialization.
 
 ## Consequences

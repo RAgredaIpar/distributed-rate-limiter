@@ -114,10 +114,9 @@ If $T_a \ge S_{\text{batch}}$, the remote tier deducts $S_{\text{batch}}$ atomic
 
 ### 4.4. Telemetry & Observability
 * **Prometheus Metrics:**
-  * `ratelimit_requests_total{tenant, status="allowed|rejected", tier="local|remote|fallback"}`: Counter of all decisions.
-  * `ratelimit_latency_seconds`: Histogram with exponential buckets to monitor $p50$, $p95$, and $p99$ latencies.
-  * `ratelimit_circuit_breaker_state{state="closed|open|half_open"}`: Gauge reflecting health state.
-  * `ratelimit_redis_errors_total{error_type}`: Counter capturing network timeouts, connection pool exhaustion, and Lua errors.
+  * `ratelimit_requests_total{tier="local|remote|fallback", allowed="true|false"}`: Counter of all decisions (the `tenant` label is intentionally omitted to avoid high-cardinality label explosion).
+  * `ratelimit_latency_seconds{tier="local|remote|fallback"}`: Histogram with exponential buckets to monitor $p50$, $p95$, and $p99$ latencies.
+  * `ratelimit_circuit_breaker_state{state="closed|open|half_open"}`: Gauge reflecting health state (1 for active state, 0 otherwise).
 
 ### 4.5. Network Interfaces
 * **gRPC Service (`ratelimit.v1.RateLimiter`):**

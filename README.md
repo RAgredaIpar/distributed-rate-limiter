@@ -118,18 +118,19 @@ Key String: "tenant:payment-service"
           FNV-1a 64-bit Hash
                      │
                      ▼
-            hash & 63 (Modulo 64)
+           hash % numShards
                      │
         ┌────────────┴────────────┐
         ▼                         ▼
   [Shard #14]               [Shard #42]
 ┌─────────────────┐       ┌─────────────────┐
-│ sync.Mutex      │       │ sync.Mutex      │
-│ map[string]*Bkt │       │ map[string]*Bkt │
+│ sync.RWMutex    │       │ sync.RWMutex    │
+│ map[string]*Ent │       │ map[string]*Ent │
+│ (per-entry mtx) │       │ (per-entry mtx) │
 └─────────────────┘       └─────────────────┘
 ```
 
-- Each shard encapsulates an isolated `sync.Mutex` and hash map.
+- Each shard encapsulates an isolated `sync.RWMutex` and hash map, with a per-entry `sync.Mutex` for fine-grained token updates.
 - Cross-key evaluations execute in parallel across CPU cores without lock interference.
 
 ---
@@ -202,10 +203,10 @@ cd distributed-rate-limiter
 make all
 ```
 
-Start the HTTP gateway server:
+Start the HTTP and gRPC gateway server:
 ```bash
-# Run server with environment configuration
-REDIS_ADDR=localhost:6379 HTTP_PORT=8080 ./bin/ratelimiter
+# Run server with environment configuration (comma-separated REDIS_ADDR supported for Cluster)
+REDIS_ADDR=localhost:6379 HTTP_PORT=8080 GRPC_PORT=9090 ./bin/ratelimiter
 ```
 
 ---
@@ -253,11 +254,11 @@ HTTP/1.1 200 OK
 Content-Type: application/json
 
 {
-  "Allowed": true,
-  "Remaining": 19,
-  "ResetAfter": 0,
-  "TierUsed": "local",
-  "Reason": "OK_LOCAL_TIER"
+  "allowed": true,
+  "remaining": 99,
+  "resetAfter": 0,
+  "tierUsed": "local",
+  "reason": "OK_LOCAL_TIER"
 }
 ```
 
@@ -267,11 +268,11 @@ HTTP/1.1 429 Too Many Requests
 Content-Type: application/json
 
 {
-  "Allowed": false,
-  "Remaining": 0,
-  "ResetAfter": 1500000000,
-  "TierUsed": "remote",
-  "Reason": "QUOTA_EXCEEDED"
+  "allowed": false,
+  "remaining": 0,
+  "resetAfter": 1500000000,
+  "tierUsed": "remote",
+  "reason": "QUOTA_EXCEEDED"
 }
 ```
 
@@ -281,11 +282,11 @@ HTTP/1.1 429 Too Many Requests
 Content-Type: application/json
 
 {
-  "Allowed": false,
-  "Remaining": 0,
-  "ResetAfter": 5000000000,
-  "TierUsed": "fallback",
-  "Reason": "FAIL_CLOSED_CRITICAL_BLOCKED: dial tcp 127.0.0.1:6379: connect: connection refused"
+  "allowed": false,
+  "remaining": 0,
+  "resetAfter": 5000000000,
+  "tierUsed": "fallback",
+  "reason": "FAIL_CLOSED_CRITICAL_BLOCKED: dial tcp 127.0.0.1:6379: connect: connection refused"
 }
 ```
 
