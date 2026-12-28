@@ -20,7 +20,7 @@ func (d *dummyLimiter) Allow(ctx context.Context, req Request) (Decision, error)
 
 type dummyStore struct{}
 
-func (s *dummyStore) AcquireLease(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (LeaseResult, error) {
+func (s *dummyStore) AcquireLease(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (LeaseResult, error) {
 	return LeaseResult{GrantedTokens: requestedBatch, Remaining: capacity - requestedBatch, ResetAfter: ttl}, nil
 }
 
@@ -96,7 +96,7 @@ func TestCoreConstantsAndInterfaces(t *testing.T) {
 	}
 
 	store := &dummyStore{}
-	lease, err := store.AcquireLease(context.Background(), "k", 5, 10, 1.0, time.Second)
+	lease, err := store.AcquireLease(context.Background(), "k", 1, 5, 10, 1.0, time.Second)
 	if err != nil || lease.GrantedTokens != 5 {
 		t.Fatalf("unexpected store response: lease=%+v err=%v", lease, err)
 	}

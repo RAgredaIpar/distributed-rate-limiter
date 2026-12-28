@@ -18,13 +18,13 @@ import (
 var _ core.Limiter = (*Engine)(nil)
 
 type mockRemoteStore struct {
-	acquireFunc func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error)
+	acquireFunc func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error)
 	pingFunc    func(ctx context.Context) error
 }
 
-func (m *mockRemoteStore) AcquireLease(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+func (m *mockRemoteStore) AcquireLease(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 	if m.acquireFunc != nil {
-		return m.acquireFunc(ctx, key, requestedBatch, capacity, refillRate, ttl)
+		return m.acquireFunc(ctx, key, minCost, requestedBatch, capacity, refillRate, ttl)
 	}
 	return core.LeaseResult{}, nil
 }
@@ -44,7 +44,7 @@ func TestTwoTierEngineEndToEnd(t *testing.T) {
 
 	remoteCalls := 0
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			remoteCalls++
 			return core.LeaseResult{
 				GrantedTokens: requestedBatch,
@@ -89,7 +89,7 @@ func TestTwoTierCircuitBreakerFallback(t *testing.T) {
 	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{FailureThreshold: 1, CooldownDuration: time.Minute}, clock)
 
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			return core.LeaseResult{}, errors.New("redis connection refused")
 		},
 	}
@@ -127,7 +127,7 @@ func TestTwoTierCircuitBreakerOpenDirectFallback(t *testing.T) {
 
 	remoteCalls := 0
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			remoteCalls++
 			return core.LeaseResult{}, errors.New("redis timeout")
 		},
@@ -175,7 +175,7 @@ func TestTwoTierCostExceedsCapacity(t *testing.T) {
 
 	remoteCalls := 0
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			remoteCalls++
 			return core.LeaseResult{GrantedTokens: requestedBatch}, nil
 		},
@@ -213,7 +213,7 @@ func TestTwoTierQuotaExceeded(t *testing.T) {
 	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{}, clock)
 
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			// Remote store has only 2 tokens left, but cost is 5
 			return core.LeaseResult{
 				GrantedTokens: 2,
@@ -254,7 +254,7 @@ func TestTwoTierLargeCostAdjustsBatch(t *testing.T) {
 
 	var lastRequestedBatch int64
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			lastRequestedBatch = requestedBatch
 			return core.LeaseResult{
 				GrantedTokens: requestedBatch,
@@ -292,7 +292,7 @@ func TestTwoTierAsyncRefill(t *testing.T) {
 
 	refillDone := make(chan struct{}, 1)
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			defer func() {
 				select {
 				case refillDone <- struct{}{}:
@@ -345,7 +345,7 @@ func TestTwoTierAsyncRefillErrorClearsRefilling(t *testing.T) {
 
 	refillDone := make(chan struct{}, 1)
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			defer func() {
 				select {
 				case refillDone <- struct{}{}:
@@ -391,7 +391,7 @@ func TestTwoTierConcurrentAllow(t *testing.T) {
 
 	var remoteCount int64
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			atomic.AddInt64(&remoteCount, 1)
 			return core.LeaseResult{
 				GrantedTokens: requestedBatch,
@@ -441,7 +441,7 @@ func TestTwoTierEngineMetricsWiring(t *testing.T) {
 	cache := NewShardedCache(16, clock)
 	breaker := circuitbreaker.NewCircuitBreaker(circuitbreaker.BreakerConfig{}, clock)
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			return core.LeaseResult{
 				GrantedTokens: requestedBatch,
 				Remaining:     50,
@@ -507,7 +507,7 @@ func TestTwoTierEngineContextCancellationDoesNotTripBreaker(t *testing.T) {
 	}, clock)
 
 	store := &mockRemoteStore{
-		acquireFunc: func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+		acquireFunc: func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 			return core.LeaseResult{}, ctx.Err()
 		},
 	}
@@ -536,7 +536,7 @@ func TestTwoTierEngineContextCancellationDoesNotTripBreaker(t *testing.T) {
 	}
 
 	// Now simulate actual downstream failure -> should trip on 2nd failure
-	store.acquireFunc = func(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+	store.acquireFunc = func(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 		return core.LeaseResult{}, errors.New("redis connection refused")
 	}
 

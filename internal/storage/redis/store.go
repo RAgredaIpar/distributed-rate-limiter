@@ -13,18 +13,28 @@ import (
 //go:embed script.lua
 var luaScriptContent string
 
-// Store implements core.RemoteStore using Redis and an embedded atomic Lua script.
+// Store implements core.RemoteStore using Redis (standalone, sentinel, or cluster)
+// and an embedded atomic Lua script.
 type Store struct {
-	client *goredis.Client
+	client goredis.UniversalClient
 	script *goredis.Script
+	clock  core.Clock
 }
 
-// NewRedisStore constructs a new Store backed by the provided Redis client.
-func NewRedisStore(client *goredis.Client) *Store {
+// NewRedisStore constructs a new Store backed by the provided Redis UniversalClient.
+// By default, timestamps are derived from Redis server TIME inside Lua to avoid node clock skew.
+func NewRedisStore(client goredis.UniversalClient) *Store {
 	return &Store{
 		client: client,
 		script: goredis.NewScript(luaScriptContent),
 	}
+}
+
+// WithClock attaches an optional client-side Clock for deterministic testing.
+// Passing nil restores the default behavior of using Redis server TIME.
+func (s *Store) WithClock(clock core.Clock) *Store {
+	s.clock = clock
+	return s
 }
 
 // Ping verifies connectivity with the Redis server.
@@ -33,16 +43,21 @@ func (s *Store) Ping(ctx context.Context) error {
 }
 
 // AcquireLease atomically calculates token availability via continuous refill in Lua,
-// persists state changes to Redis, and returns the granted batch.
-func (s *Store) AcquireLease(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
-	nowUnix := float64(time.Now().UnixNano()) / 1e9
+// enforces an all-or-nothing check against minCost, persists state changes to Redis,
+// and returns the granted batch along with millisecond-precision ResetAfter when denied.
+func (s *Store) AcquireLease(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+	nowUnix := float64(0)
+	if s.clock != nil {
+		nowUnix = float64(s.clock.Now().UnixNano()) / 1e9
+	}
+
 	ttlSec := int(ttl.Seconds())
 	if ttlSec <= 0 {
 		ttlSec = 3600
 	}
 
 	redisKey := fmt.Sprintf("ratelimit:%s", key)
-	res, err := s.script.Run(ctx, s.client, []string{redisKey}, requestedBatch, capacity, refillRate, nowUnix, ttlSec).Result()
+	res, err := s.script.Run(ctx, s.client, []string{redisKey}, minCost, requestedBatch, capacity, refillRate, nowUnix, ttlSec).Result()
 	if err != nil {
 		return core.LeaseResult{}, err
 	}
@@ -60,15 +75,15 @@ func (s *Store) AcquireLease(ctx context.Context, key string, requestedBatch int
 	if err != nil {
 		return core.LeaseResult{}, fmt.Errorf("invalid remaining tokens: %w", err)
 	}
-	resetAfterSec, err := toInt64(values[2])
+	resetAfterMs, err := toInt64(values[2])
 	if err != nil {
-		return core.LeaseResult{}, fmt.Errorf("invalid reset_after: %w", err)
+		return core.LeaseResult{}, fmt.Errorf("invalid reset_after_ms: %w", err)
 	}
 
 	return core.LeaseResult{
 		GrantedTokens: granted,
 		Remaining:     remaining,
-		ResetAfter:    time.Duration(resetAfterSec) * time.Second,
+		ResetAfter:    time.Duration(resetAfterMs) * time.Millisecond,
 	}, nil
 }
 

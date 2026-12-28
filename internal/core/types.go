@@ -64,7 +64,7 @@ type LeaseResult struct {
 
 // RemoteStore defines operations for coordinating token leases with a shared backend.
 type RemoteStore interface {
-	AcquireLease(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (LeaseResult, error)
+	AcquireLease(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (LeaseResult, error)
 	Ping(ctx context.Context) error
 }
 

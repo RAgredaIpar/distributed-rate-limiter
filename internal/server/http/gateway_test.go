@@ -19,7 +19,7 @@ import (
 
 type dummyStore struct{}
 
-func (d *dummyStore) AcquireLease(ctx context.Context, key string, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
+func (d *dummyStore) AcquireLease(ctx context.Context, key string, minCost int64, requestedBatch int64, capacity int64, refillRate float64, ttl time.Duration) (core.LeaseResult, error) {
 	return core.LeaseResult{GrantedTokens: requestedBatch, Remaining: 100}, nil
 }
 

@@ -102,7 +102,7 @@ func (e *Engine) Allow(ctx context.Context, req core.Request) (decision core.Dec
 	}
 
 	// 3. Try Tier 2: Remote Store (Redis Lua lease)
-	lease, err := e.store.AcquireLease(ctx, req.Key, batchSize, req.Capacity, req.RefillRate, time.Minute)
+	lease, err := e.store.AcquireLease(ctx, req.Key, req.Cost, batchSize, req.Capacity, req.RefillRate, time.Minute)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			e.breaker.RecordFailure()
@@ -157,7 +157,7 @@ func (e *Engine) asyncRefill(req core.Request) {
 		batchSize = req.Capacity
 	}
 
-	lease, err := e.store.AcquireLease(ctx, req.Key, batchSize, req.Capacity, req.RefillRate, time.Minute)
+	lease, err := e.store.AcquireLease(ctx, req.Key, 0, batchSize, req.Capacity, req.RefillRate, time.Minute)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			e.breaker.RecordFailure()
