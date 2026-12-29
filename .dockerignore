@@ -1,0 +1,9 @@
+.git
+.github
+bin/
+docs/
+*.out
+*.test
+*.exe
+.vscode/
+.idea/
